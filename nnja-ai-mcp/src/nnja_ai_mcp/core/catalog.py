@@ -115,12 +115,35 @@ class Catalog:
             raise CatalogError(f"Location '{name}' is not available yet: {loc['description']}", avail)
         return name, loc
 
+    async def arraylake_namespaces(self) -> list[str]:
+        """Return the Arraylake top-level namespaces of every location that has one."""
+        locs = (await self.manifest())["locations"].values()
+        return [al["namespace"] for loc in locs if (al := loc.get("arraylake"))]
+
+    async def iceberg_catalog(self, loc: dict[str, Any], name: str | None) -> str:
+        """Choose the Iceberg catalog for a read: ``static`` (the tables.json index) or ``arraylake``.
+
+        Args:
+            loc: A location record from the manifest.
+            name: The requested catalog, or None for the location's default.
+
+        Raises:
+            CatalogError: If the requested catalog isn't offered at this location.
+        """
+        offered = [c for c, ok in iceberg_catalogs(loc).items() if ok]
+        name = name or loc.get("default_iceberg_catalog", "static")
+        if name in offered:
+            return name
+        if not offered:
+            raise CatalogError("This location has no Iceberg catalog yet; use route='parquet'.")
+        raise CatalogError(f"This location has no '{name}' Iceberg catalog.", offered)
+
     async def resolve(self, name: str) -> dict[str, Any]:
         """Resolve a table name to its summary.
 
         Accepts a data path (``atms/atms/NC021203``), an Iceberg name (``nnja_v2.atms_atms_nc021203``),
-        a slug (``atms-atms-nc021203``) or a message type when it is unique (``NC021203``,
-        ``ADPUPA``). Matching ignores case.
+        an Arraylake identifier (``nnja-ai-v2.atms.atms.nc021203``), a slug (``atms-atms-nc021203``) or a
+        message type when it is unique (``NC021203``, ``ADPUPA``). Matching ignores case.
 
         Args:
             name: Table name in any accepted form.
@@ -133,6 +156,9 @@ class Catalog:
         """
         key = name.strip().strip("/").lower()
         tables = await self.summaries()
+        for ns in await self.arraylake_namespaces():  # an Arraylake identifier: <namespace>.<path levels>.<type>
+            if key.startswith(ns.lower() + "."):
+                key = key[len(ns) + 1 :].replace(".", "/")
         for t in tables:
             if key in (t["table"].lower(), t["iceberg_name"].lower(), t["slug"], t["iceberg_name"].split(".")[-1]):
                 return t
@@ -199,3 +225,25 @@ def column_suggestions(detail: dict[str, Any], name: str, n: int = 5) -> list[st
     return difflib.get_close_matches(name.upper(), paths, n=n, cutoff=0.5) or difflib.get_close_matches(
         name.upper(), [p.split(".")[-1] for p in paths], n=n, cutoff=0.6
     )
+
+
+def arraylake_identifier(namespace: str, data_path: str) -> list[str]:
+    """Return a table's Arraylake identifier: the top-level namespace, then the data path, lowercased.
+
+    ``conv/convbufr/adpupa/NC002001`` becomes ``[namespace, "conv", "convbufr", "adpupa", "nc002001"]``.
+    Each path part is one nested namespace and the message type is the table. Nested names are
+    case-sensitive in Arraylake and engines lowercase unquoted names, so every part is lowercase.
+
+    Args:
+        namespace: The Arraylake top-level namespace.
+        data_path: The table's data path.
+    """
+    return [namespace, *data_path.strip("/").lower().split("/")]
+
+
+def iceberg_catalogs(loc: dict[str, Any]) -> dict[str, bool]:
+    """Which Iceberg catalogs a location offers: ``static`` (tables.json) and ``arraylake``."""
+    return {
+        "static": bool(loc.get("iceberg_catalog")),
+        "arraylake": bool((loc.get("arraylake") or {}).get("available")),
+    }

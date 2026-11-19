@@ -1,7 +1,7 @@
 import pytest
 
 from nnja_ai_mcp.core import CatalogError, LocalFetcher
-from nnja_ai_mcp.core.catalog import find_column
+from nnja_ai_mcp.core.catalog import arraylake_identifier, find_column
 
 BUNDLE = __import__("pathlib").Path(__file__).parent / "fixtures" / "bundle"
 
@@ -17,6 +17,9 @@ pytestmark = pytest.mark.anyio
         "NC021203",
         "nc021203",
         "/atms/atms/NC021203/",
+        "nnja-ai-v2.atms.atms.nc021203",  # Arraylake identifier
+        "NNJA-AI-V2.atms.atms.NC021203",
+        "atms/atms/nc021203",  # as the Arraylake web app shows it
     ],
 )
 async def test_resolve_accepts_every_name_form(cat, name):
@@ -57,3 +60,30 @@ async def test_docs_pages(cat):
     text = await cat.doc("get-started/choose-a-route")
     assert text.startswith("# Choose a route")
     assert "import " not in text.split("\n")[2]  # MDX imports stripped
+
+
+def test_arraylake_identifier_follows_the_data_path():
+    assert arraylake_identifier("ns", "conv/convbufr/adpupa/NC002001") == [
+        "ns",
+        "conv",
+        "convbufr",
+        "adpupa",
+        "nc002001",
+    ]
+    assert arraylake_identifier("ns", "/conv/prepbufr/ADPUPA/") == ["ns", "conv", "prepbufr", "adpupa"]
+
+
+async def test_iceberg_catalog_choice(cat):
+    _, loc = await cat.location()
+    assert await cat.iceberg_catalog(loc, None) == loc["default_iceberg_catalog"]
+    assert await cat.iceberg_catalog(loc, "arraylake") == "arraylake"
+    off = {**loc, "arraylake": {**loc["arraylake"], "available": False}}
+    with pytest.raises(CatalogError, match="no 'arraylake'"):
+        await cat.iceberg_catalog(off, "arraylake")
+
+
+async def test_arraylake_docs_page(cat):
+    text = await cat.doc("access/arraylake")
+    assert text.startswith("# Read through Arraylake")
+    for needle in ("SUPPORT_NESTED_NAMESPACES true", "ACCESS_DELEGATION_MODE 'none'", "nnja-ai-v2.conv.convbufr"):
+        assert needle in text

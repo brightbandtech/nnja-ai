@@ -16,6 +16,7 @@ DOCS = {
     "availability": "nnja://docs/explore/availability",
     "platforms": "nnja://docs/explore/platforms",
     "public": "nnja://docs/archive/public-surfaces",
+    "arraylake": "nnja://docs/access/arraylake",
 }
 
 

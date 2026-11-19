@@ -93,3 +93,13 @@ async def test_known_issues_window(cat):
 async def test_update_log_marks_illustrative(cat):
     r = await D.update_log(cat, "2026-10-01", ["mtiasi"])
     assert len(r["entries"]) == 2 and "warning" in r
+
+
+async def test_describe_table_access_paths(cat):
+    r = await D.describe_table(cat, "conv/convbufr/adpupa/NC002001")
+    al = r["access"]["arraylake"]
+    assert al["identifier"] == "nnja-ai-v2.conv.convbufr.adpupa.nc002001"
+    assert al["duckdb"].startswith('al."nnja-ai-v2.conv.convbufr.adpupa".nc002001')
+    assert al["spark"] == "al.`nnja-ai-v2`.conv.convbufr.adpupa.nc002001"
+    assert al["web_app_path"] == "conv/convbufr/adpupa/nc002001"
+    assert r["access"]["iceberg_static"]["name"] == "nnja_v2.conv_convbufr_adpupa_nc002001"

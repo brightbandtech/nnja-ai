@@ -95,9 +95,15 @@ async def test_hyperspectral_warns_to_stream(cat):
         ("pyarrow", "parquet", "parquet"),
         ("pyiceberg", "iceberg", "dataframe"),
         ("pyiceberg", "iceberg", "parquet"),
+        ("duckdb", "arraylake", "dataframe"),
+        ("duckdb", "arraylake", "parquet"),
+        ("pyiceberg", "arraylake", "arrow"),
+        ("pyiceberg", "arraylake", "parquet"),
     ],
 )
 async def test_every_engine_renders_clean_script(cat, engine, route, output):
+    catalog = "arraylake" if route == "arraylake" else None
+    route = "iceberg" if catalog else route
     r = await _plan(
         cat,
         tables=["NC021203", "ADPUPA"],
@@ -107,6 +113,7 @@ async def test_every_engine_renders_clean_script(cat, engine, route, output):
         route=route,
         engine=engine,
         output=output,
+        catalog=catalog,
     )
     assert r["plan"]["route"] == route
     assert r["script"].startswith("# /// script")
@@ -124,3 +131,34 @@ async def test_plan_id_is_stable(cat):
     a = await P.plan_read(cat, ["NC021203"], "2024-07-14", "2024-07-14")
     b = await P.plan_read(cat, ["NC021203"], "2024-07-14", "2024-07-14")
     assert a["plan"]["plan_id"] == b["plan"]["plan_id"]
+
+
+async def test_arraylake_catalog(cat):
+    r = await _plan(cat, tables=["ADPUPA"], start="2024-07-14", end="2024-07-14", catalog="arraylake")
+    plan = r["plan"]
+    assert plan["route"] == "iceberg" and plan["iceberg_catalog"]["name"] == "arraylake"
+    assert plan["reads"][0]["arraylake_identifier"] == ["nnja-ai-v2", "conv", "prepbufr", "adpupa"]
+    assert 'al."nnja-ai-v2.conv.prepbufr"."adpupa"' in r["script"]
+    assert "SUPPORT_NESTED_NAMESPACES true" in r["script"] and "ACCESS_DELEGATION_MODE 'none'" in r["script"]
+    assert "metadata_location" not in r["script"]  # no tables.json lookup
+    assert any("does not mirror every table" in w for w in plan["warnings"])
+    assert "nnja://docs/access/arraylake" in r["docs"]
+
+    py = await _plan(
+        cat, tables=["ADPUPA"], start="2024-07-14", end="2024-07-14", catalog="arraylake", engine="pyiceberg"
+    )
+    assert "get_iceberg(ARRAYLAKE_ORG)" in py["script"] and "RoutedFileIO(tbl.io, tbl.location())" in py["script"]
+    assert 'requires-python = ">=3.12"' in py["script"]
+
+
+async def test_static_catalog_is_unchanged(cat):
+    r = await _plan(cat, tables=["ADPUPA"], start="2024-07-14", end="2024-08-20", engine="duckdb")
+    assert r["plan"]["iceberg_catalog"]["name"] == "static"
+    assert "iceberg_scan('{metadata}')" in r["script"] and "ARRAYLAKE" not in r["script"]
+
+
+async def test_arraylake_catalog_needs_iceberg_route(cat):
+    with pytest.raises(ValueError, match="Iceberg route"):
+        await P.plan_read(cat, ["ADPUPA"], "2024-07-14", "2024-07-14", route="parquet", catalog="arraylake")
+    with pytest.raises(ValueError, match="catalog must be"):
+        await P.plan_read(cat, ["ADPUPA"], "2024-07-14", "2024-07-14", catalog="glue")

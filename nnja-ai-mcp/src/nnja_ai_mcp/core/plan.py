@@ -13,13 +13,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from nnja_ai_mcp import __version__
-from nnja_ai_mcp.core.catalog import Catalog, CatalogError, column_suggestions, find_column
+from nnja_ai_mcp.core.catalog import Catalog, CatalogError, arraylake_identifier, column_suggestions, find_column
 from nnja_ai_mcp.core.common import envelope, human_bytes, parse_window
 from nnja_ai_mcp.core.discover import ID_COLUMNS
 from nnja_ai_mcp.core.render import render_script
 
 PLAN_SCHEMA_VERSION = 1
 ROUTES = ("auto", "parquet", "iceberg")
+CATALOGS = ("static", "arraylake")
 ENGINES = {"parquet": ("duckdb", "polars", "pyarrow"), "iceberg": ("duckdb", "pyiceberg")}
 OUTPUTS = ("dataframe", "arrow", "parquet")
 VIRTUAL = {"cycle": "Cycle (t00z..t18z), parsed from SRC_FILENAME."}
@@ -135,6 +136,7 @@ async def plan_read(
     engine: str | None = None,
     output: str = "dataframe",
     location: str | None = None,
+    catalog: str | None = None,
 ) -> dict[str, Any]:
     """Plan a read and render it as a runnable script.
 
@@ -153,6 +155,9 @@ async def plan_read(
             ``pyiceberg`` for Iceberg.
         output: ``dataframe``, ``arrow`` or ``parquet`` (stream to files under ``out/``).
         location: Data location (default: the catalog's default).
+        catalog: Iceberg catalog: ``static`` (the tables.json index) or ``arraylake`` (Earthmover's
+            Iceberg REST catalog, tables addressed by name). Default: the location's default.
+            Asking for ``arraylake`` with ``route='auto'`` picks the Iceberg route.
 
     Returns:
         ``plan`` (the D0 Plan), ``script`` (a PEP 723 script) and ``script_filename``.
@@ -165,6 +170,10 @@ async def plan_read(
         raise ValueError("give at least one table")
     if route not in ROUTES:
         raise ValueError(f"route must be one of {ROUTES}")
+    if catalog not in (None, *CATALOGS):
+        raise ValueError(f"catalog must be one of {CATALOGS}")
+    if catalog and route == "parquet":
+        raise ValueError("catalog applies to the Iceberg route; use route='iceberg' or 'auto'")
     if output not in OUTPUTS:
         raise ValueError(f"output must be one of {OUTPUTS}")
     if bbox is not None:
@@ -282,7 +291,9 @@ async def plan_read(
 
     # Route and engine.
     if route == "auto":
-        if engine in ("polars", "pyarrow"):
+        if catalog == "arraylake":
+            chosen, reason = "iceberg", "the Arraylake catalog serves Iceberg tables"
+        elif engine in ("polars", "pyarrow"):
             chosen, reason = "parquet", f"{engine} reads plain Parquet"
         elif engine == "pyiceberg":
             chosen, reason = "iceberg", "pyiceberg reads Iceberg"
@@ -296,8 +307,11 @@ async def plan_read(
     engine = engine or "duckdb"
     if engine not in ENGINES[chosen]:
         raise ValueError(f"engine '{engine}' isn't offered for the {chosen} route; use one of {ENGINES[chosen]}")
-    if chosen == "iceberg" and not loc.get("iceberg_catalog"):
-        raise CatalogError(f"Location '{loc_name}' has no Iceberg catalog yet; use route='parquet'.")
+    ice_catalog = await cat.iceberg_catalog(loc, catalog) if chosen == "iceberg" else None
+    arraylake = loc["arraylake"] if ice_catalog == "arraylake" else None
+    if arraylake:
+        for r in reads:
+            r["arraylake_identifier"] = arraylake_identifier(arraylake["namespace"], r["table"])
     if chosen == "parquet" and max_days > 366:
         plan_warnings.append(f"{max_days} days on plain Parquet lists every partition; the Iceberg route is better.")
     if chosen == "parquet" and max_epochs > 1:
@@ -315,11 +329,23 @@ async def plan_read(
             + (" of hyperspectral data" if any_hyper else "")
             + ": consider output='parquet', which streams batches to disk instead of holding everything in memory."
         )
-    if chosen == "iceberg":
+    if ice_catalog == "static":
         plan_warnings.append(
             "The Iceberg route looks up the table's current metadata file in the catalog index at run time; "
             "it has not been verified end to end against the dev bucket yet."
         )
+    if arraylake:
+        if arraylake["coverage"] != "full":
+            plan_warnings.append(
+                "Arraylake does not mirror every table yet. If the script reports a missing table, "
+                "re-plan with catalog='static'."
+            )
+        if arraylake["data_credentials"] == "own":
+            plan_warnings.append(
+                "Arraylake's handed-out credentials cover only table metadata, so the script reads the data "
+                "files with your own Google credentials as well as an Arraylake token "
+                "(ARRAYLAKE_TOKEN or `arraylake auth login`)."
+            )
 
     intent = {
         "tables": [r["table"] for r in reads],
@@ -329,6 +355,7 @@ async def plan_read(
         "bbox": bbox,
         "platforms": platforms,
         "route": chosen,
+        "catalog": ice_catalog,
         "engine": engine,
         "output": output,
         "location": loc_name,
@@ -345,6 +372,13 @@ async def plan_read(
         "location": {"name": loc_name, "parquet_root": loc["parquet_root"], "auth": loc["auth"]},
         "route": chosen,
         "route_reason": reason,
+        "iceberg_catalog": (
+            None
+            if ice_catalog is None
+            else {"name": "static", "index": loc["iceberg_catalog"]}
+            if ice_catalog == "static"
+            else {"name": "arraylake", **{k: arraylake[k] for k in ("org", "namespace", "endpoint")}}
+        ),
         "engine": engine,
         "output": output,
         "reads": reads,
@@ -376,5 +410,5 @@ async def plan_read(
             "run": f"uv run nnja_read_{plan_id}.py",
             "next": "Run review_snippet on any edits before running the script.",
         },
-        ["routes"],
+        ["routes", "arraylake"] if arraylake else ["routes"],
     )

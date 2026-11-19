@@ -29,6 +29,10 @@ How to use it:
 3. `coverage`, `schema_history` and `known_issues` before a long or multi-year read.
 4. `plan_read` before writing read code. It picks the route (Iceberg or plain Parquet) and engine,
    estimates the size, and returns a self-contained script.
+   Iceberg tables are also served by Arraylake (Earthmover's Iceberg REST catalog), named
+   <namespace>.<data path, lowercase, dot-separated>; `describe_table` gives each table's name.
+   Use `catalog="arraylake"` when the user works in Arraylake, or wants to reach tables by name from
+   PyIceberg (Earthmover's recommended client), DuckDB or Spark (see nnja://docs/access/arraylake).
 5. `review_snippet` on any code you write or edit, before running it.
 Always read with a time window and an explicit column list. Every answer carries `catalog_as_of`:
 record the date you read the data, because fixes overwrite data in place (`update_log` lists them).
@@ -37,7 +41,11 @@ record the date you read the data, because fixes overwrite data in place (`updat
 RO = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 
 TableArg = Annotated[
-    str, Field(description="Table: data path (atms/atms/NC021203), Iceberg name, or unique message type (ADPUPA).")
+    str,
+    Field(
+        description="Table: data path (atms/atms/NC021203), Iceberg name, Arraylake identifier "
+        "(nnja-ai-v2.atms.atms.nc021203), or unique message type (ADPUPA)."
+    ),
 ]
 DateArg = Annotated[str | None, Field(description="YYYY, YYYY-MM or YYYY-MM-DD.")]
 
@@ -173,9 +181,19 @@ def build_server(cat: Catalog) -> MCPServer:
             Field(description="Default duckdb. Parquet: duckdb, polars, pyarrow. Iceberg: duckdb, pyiceberg."),
         ] = None,
         output: Literal["dataframe", "arrow", "parquet"] = "dataframe",
+        catalog: Annotated[
+            Literal["static", "arraylake"] | None,
+            Field(
+                description="Iceberg catalog. static: the tables.json index (Google credentials only). "
+                "arraylake: Earthmover's Iceberg REST catalog, tables by name (needs an Arraylake token). "
+                "Default: the location's default. arraylake with route auto picks Iceberg."
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Plan a read (route, partitions, columns, filters, size, warnings) and return a runnable PEP 723 script."""
-        return await plan.plan_read(cat, tables, start, end, columns, bbox, platforms, route, engine, output)
+        return await plan.plan_read(
+            cat, tables, start, end, columns, bbox, platforms, route, engine, output, catalog=catalog
+        )
 
     @mcp.tool(annotations=RO)
     @_friendly

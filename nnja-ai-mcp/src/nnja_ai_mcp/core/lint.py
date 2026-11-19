@@ -30,6 +30,11 @@ RULES: dict[str, tuple[str, str]] = {
     "NNJA112": ("warning", "v1 nnja_ai SDK"),
     "NNJA113": ("error", "Hourly type read with a daily file name"),
     "NNJA114": ("info", "Filter on OBS_TIME_EPOCH for Parquet pushdown"),
+    "NNJA120": ("error", "Arraylake attached in DuckDB without nested namespaces"),
+    "NNJA121": ("warning", "Arraylake's credentials alone can't read the data files"),
+    "NNJA122": ("error", "Arraylake identifiers are lowercase"),
+    "NNJA123": ("warning", "polars scan_iceberg on tables without field IDs"),
+    "NNJA124": ("warning", "Timestamp literal read in the local time zone"),
 }
 
 TABLE_PATH = re.compile(
@@ -115,6 +120,98 @@ async def review_snippet(cat: Catalog, code: str, language: str = "auto") -> dic
     for pat, msg in PRIVATE:
         for m in pat.finditer(code):
             findings.append(_finding("NNJA103", msg, _line_of(code, m.start())))
+
+    # Arraylake: identifiers, DuckDB ATTACH options, credentials.
+    arraylake = [al for loc in (await cat.manifest())["locations"].values() if (al := loc.get("arraylake"))]
+    for al in arraylake:
+        ns = al["namespace"]
+        for m in re.finditer(re.escape(ns) + r"""((?:\s*["'`]?\s*[.,]\s*["'`]?\s*[A-Za-z0-9_]+)+)""", code):
+            parts = re.findall(r"[A-Za-z0-9_]+", m.group(1))
+            line = _line_of(code, m.start())
+            if any(p != p.lower() for p in parts):
+                findings.append(
+                    _finding(
+                        "NNJA122",
+                        f"'{ns}.{'.'.join(parts)}': nested namespace and table names are lowercase in Arraylake, "
+                        "and the match is case-sensitive.",
+                        line,
+                        f"Use {ns}.{'.'.join(p.lower() for p in parts)}.",
+                    )
+                )
+            dp = "/".join(parts).lower()
+            if dp in lower_map:
+                referenced.append(lower_map[dp])
+            elif not any(k.lower().startswith(dp + "/") for k in summaries):
+                findings.append(
+                    _finding(
+                        "NNJA104",
+                        f"'{ns}.{'.'.join(parts)}' doesn't name a table in the catalog.",
+                        line,
+                        "describe_table gives each table's Arraylake identifier.",
+                    )
+                )
+    referenced = list(dict.fromkeys(referenced))
+    flat = re.sub(r"\s+", " ", upper)
+    if arraylake and "ATTACH" in flat and "EARTHMOVER" in flat:
+        line = _line_of(code, upper.index("ATTACH"))
+        if "SUPPORT_NESTED_NAMESPACES" not in flat:
+            findings.append(
+                _finding(
+                    "NNJA120",
+                    "Without SUPPORT_NESTED_NAMESPACES, DuckDB sees only top-level namespaces, so no NNJA table.",
+                    line,
+                    "Add SUPPORT_NESTED_NAMESPACES true to the ATTACH options.",
+                )
+            )
+        if any(al["data_credentials"] == "own" for al in arraylake) and "ACCESS_DELEGATION_MODE 'NONE'" not in flat:
+            findings.append(
+                _finding(
+                    "NNJA121",
+                    "The catalog's handed-out credentials cover table metadata only; scans of the data files get 403.",
+                    line,
+                    "ATTACH with ACCESS_DELEGATION_MODE 'none' and create a GCS secret from your own credentials.",
+                )
+            )
+    scan = re.search(r"\.scan\(", code)
+    if (
+        scan
+        and any(al["data_credentials"] == "own" for al in arraylake)
+        and re.search(r"\bget_iceberg\(|EARTHMOVER\.IO/ICEBERG", code, re.I)
+        and not re.search(r"\.io\s*=|FileIO", code)
+    ):
+        findings.append(
+            _finding(
+                "NNJA121",
+                "A table loaded from Arraylake reads its data files with the catalog's credentials, which cover "
+                "only table metadata, so the scan gets 403.",
+                _line_of(code, scan.start()),
+                "Route paths outside table.location() to your own credentials (see nnja://docs/access/arraylake), "
+                "or use plan_read(..., catalog='arraylake').",
+            )
+        )
+    if polars_scan := re.search(r"\bscan_iceberg\(", code):
+        findings.append(
+            _finding(
+                "NNJA123",
+                "pl.scan_iceberg fails on NNJA tables: their Parquet files carry no Iceberg field IDs (polars #24915).",
+                _line_of(code, polars_scan.start()),
+                "Scan with PyIceberg and call .to_polars().",
+            )
+        )
+    has_tz_setting = re.search(r"SET\s+TIMEZONE", upper)
+    for m in re.finditer(r"OBS_TIME\"?\s*(?:>=|<=|<|>|=|BETWEEN)\s*(TIMESTAMP(?:TZ)?)\s*'([^']*)'", upper):
+        kind, value = m.group(1), m.group(2)
+        if kind == "TIMESTAMP" or (not re.search(r"(\+|-)\d{2}(:?\d{2})?$|Z$", value) and not has_tz_setting):
+            findings.append(
+                _finding(
+                    "NNJA124",
+                    "OBS_TIME is UTC, but DuckDB reads this literal in the session's time zone, "
+                    "which shifts the window off the UTC day.",
+                    _line_of(code, m.start()),
+                    "Write TIMESTAMPTZ '… +00:00', or SET TimeZone = 'UTC' first.",
+                )
+            )
+            break
 
     # Time window.
     has_window = bool(re.search(r"OBS_DATE\s*=\s*['\"]?\d{4}-\d{2}-\d{2}|OBS_DATE=\d{4}", code)) or bool(

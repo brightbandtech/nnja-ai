@@ -12,7 +12,7 @@ from collections import defaultdict
 from datetime import date
 from typing import Any
 
-from nnja_ai_mcp.core.catalog import Catalog, CatalogError, column_suggestions, find_column
+from nnja_ai_mcp.core.catalog import Catalog, CatalogError, arraylake_identifier, column_suggestions, find_column
 from nnja_ai_mcp.core.common import days_in, envelope, human_bytes, page, parse_day
 
 STOPWORDS = {
@@ -243,6 +243,7 @@ async def describe_table(cat: Catalog, table: str) -> dict[str, Any]:
         "caveats": [{"severity": i["severity"], "summary": i["summary"], "detail": i["detail"]} for i in issues],
         "decoder_versions": d["decoder_versions"],
     }
+    body["access"] = access(d, loc)
     if sats:
         body["satellites"] = [{"SAID": k, "label": lbl} for k, lbl in sats]
     if d["hyperspectral"]:
@@ -251,6 +252,44 @@ async def describe_table(cat: Catalog, table: str) -> dict[str, Any]:
             "batches; plan_read does this for you."
         )
     return await envelope(cat, body, ["layout", "routes"])
+
+
+def access(d: dict[str, Any], loc: dict[str, Any]) -> dict[str, Any]:
+    """How to reach one table at a location: plain Parquet, the static Iceberg index, and Arraylake.
+
+    Args:
+        d: Per-table detail.
+        loc: The location record from the manifest.
+
+    Returns:
+        One entry per access path the location offers. ``plan_read`` writes the full code.
+    """
+    out: dict[str, Any] = {"parquet": f"{loc['parquet_root']}/{d['table']}/OBS_DATE=YYYY-MM-DD/"}
+    if loc.get("iceberg_catalog"):
+        out["iceberg_static"] = {"name": d["iceberg_name"], "index": loc["iceberg_catalog"]}
+    al = loc.get("arraylake") or {}
+    if al.get("available"):
+        ident = arraylake_identifier(al["namespace"], d["table"])
+        *levels, name = ident
+        out["arraylake"] = {
+            "identifier": ".".join(ident),
+            "catalog": {"uri": al["endpoint"], "warehouse": al["org"]},
+            "pyiceberg": f"Client().get_iceberg({al['org']!r}).load_table({tuple(ident)!r})",
+            "duckdb": f'al."{".".join(levels)}".{name}  -- ATTACH with SUPPORT_NESTED_NAMESPACES true',
+            "spark": f"al.`{levels[0]}`.{'.'.join([*levels[1:], name])}",
+            "web_app_path": "/".join(ident[1:]),
+            "data_credentials": (
+                "own: read data files with your own bucket credentials (see the docs page)"
+                if al["data_credentials"] == "own"
+                else "vended by the catalog"
+            ),
+            "mirrored": "yes"
+            if al["coverage"] == "full"
+            else "not guaranteed yet; a failed load means use the static catalog",
+            "docs": "nnja://docs/access/arraylake",
+        }
+    out["default_iceberg_catalog"] = loc.get("default_iceberg_catalog", "static")
+    return out
 
 
 async def describe_columns(

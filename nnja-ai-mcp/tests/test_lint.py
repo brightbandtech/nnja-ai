@@ -78,3 +78,57 @@ async def test_clean_snippet(cat):
 FROM read_parquet('gs://x/data/v2/atms/atms/NC021203/OBS_DATE=2024-07-14/*.parquet')"""
     r = await L.review_snippet(cat, sql)
     assert r["ok"] and not r["findings"] and r["executed"] is False
+
+
+ATTACH = (
+    "ATTACH 'brightband' AS al (TYPE iceberg, SECRET al, ENDPOINT 'https://api.earthmover.io/iceberg'{opts});\n"
+    'SELECT OBS_TIME, LAT FROM al."nnja-ai-v2.conv.convbufr.adpupa".nc002001\n'
+    "WHERE OBS_TIME >= TIMESTAMPTZ '2024-07-14 00:00:00+00:00' AND OBS_TIME < TIMESTAMPTZ '2024-07-15 00:00:00+00:00'"
+)
+
+
+async def test_arraylake_duckdb_attach(cat):
+    bare = await L.review_snippet(cat, ATTACH.format(opts=""), "sql")
+    assert {"NNJA120", "NNJA121"} <= rules(bare)
+    assert bare["tables_referenced"] == ["conv/convbufr/adpupa/NC002001"]
+    good = ATTACH.format(opts=", ACCESS_DELEGATION_MODE 'none', SUPPORT_NESTED_NAMESPACES true")
+    assert not rules(await L.review_snippet(cat, good, "sql")) & {"NNJA120", "NNJA121", "NNJA124"}
+
+
+async def test_arraylake_identifier_case_and_unknown(cat):
+    code = 'catalog.load_table(("nnja-ai-v2", "conv", "convbufr", "adpupa", "NC002001"))'
+    r = await L.review_snippet(cat, code)
+    assert "NNJA122" in rules(r) and r["tables_referenced"] == ["conv/convbufr/adpupa/NC002001"]
+    assert "NNJA104" in rules(await L.review_snippet(cat, 'catalog.load_table("nnja-ai-v2.atms.atms.nc999999")'))
+
+
+async def test_arraylake_pyiceberg_without_own_credentials(cat):
+    code = """
+from arraylake import Client
+t = Client().get_iceberg("brightband").load_table("nnja-ai-v2.conv.convbufr.adpupa.nc002001")
+df = t.scan(row_filter="OBS_TIME >= '2024-07-14T00:00:00+00:00'", selected_fields=("LAT",)).to_pandas()
+"""
+    assert "NNJA121" in rules(await L.review_snippet(cat, code))
+    routed = code.replace("df =", "t.io = RoutedFileIO(t.io, t.location())\ndf =")
+    assert "NNJA121" not in rules(await L.review_snippet(cat, routed))
+
+
+async def test_polars_scan_iceberg(cat):
+    assert "NNJA123" in rules(await L.review_snippet(cat, "import polars as pl\nlf = pl.scan_iceberg(t)"))
+
+
+async def test_local_zone_timestamp_literal(cat):
+    sql = "SELECT LAT FROM t WHERE OBS_TIME >= TIMESTAMP '2024-07-14' AND OBS_TIME < TIMESTAMP '2024-07-15'"
+    assert "NNJA124" in rules(await L.review_snippet(cat, sql, "sql"))
+    assert "NNJA124" not in rules(
+        await L.review_snippet(cat, "SET TimeZone = 'UTC';\n" + sql.replace("TIMESTAMP ", "TIMESTAMPTZ "), "sql")
+    )
+
+
+async def test_arraylake_docs_snippets_are_clean(cat):
+    import re
+
+    text = await cat.doc("access/arraylake")
+    for lang, block in re.findall(r"```(python|sql)\n(.*?)```", text, re.S):
+        r = await L.review_snippet(cat, block, lang)
+        assert r["ok"], (lang, r["findings"])

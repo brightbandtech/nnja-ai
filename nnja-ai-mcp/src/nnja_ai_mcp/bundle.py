@@ -33,6 +33,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from nnja_ai_mcp import arraylake_doc
+
 BUNDLE_VERSION = 1
 
 # Data locations. The public NODD / R2 locations are listed so that plans can name them, but they
@@ -44,6 +46,22 @@ LOCATIONS: dict[str, dict[str, Any]] = {
         "parquet_root": "gs://bb-nnja-ai-dev-v2/data/v2",
         "iceberg_catalog": "gs://bb-nnja-ai-dev-v2/iceberg/v2/tables.json",
         "auth": "google",
+        # Arraylake mirrors the Iceberg tables as nested namespaces (see core.catalog.arraylake_identifier).
+        # Names and coverage can change: edit this block and rebuild the bundle; no code change is needed.
+        "arraylake": {
+            "available": True,
+            "org": "brightband",
+            "namespace": "nnja-ai-v2",
+            "endpoint": "https://api.earthmover.io/iceberg",
+            "min_client_version": "1.9",
+            # "own": vended credentials cover only each table's metadata, so data files are read with the
+            # caller's own bucket credentials. Switch to "vended" once Arraylake's credentials cover them.
+            "data_credentials": "own",
+            # "partial": some tables are not mirrored yet; "full": every catalog table is.
+            "coverage": "partial",
+        },
+        # Which Iceberg catalog plan_read uses when none is requested: "static" (tables.json) or "arraylake".
+        "default_iceberg_catalog": "static",
     },
     "nodd": {
         "available": False,
@@ -51,6 +69,8 @@ LOCATIONS: dict[str, dict[str, Any]] = {
         "parquet_root": None,
         "iceberg_catalog": None,
         "auth": "anonymous",
+        "arraylake": None,
+        "default_iceberg_catalog": "static",
     },
 }
 DEFAULT_LOCATION = "dev"
@@ -380,6 +400,15 @@ def build_bundle(docs_demo: Path, out: Path, tables: list[str] | None = None) ->
             (out / "docs" / section).mkdir(parents=True, exist_ok=True)
             (out / "docs" / section / f"{mdx.stem}.md").write_text(md)
             docs_index.append({"page": page_id, "title": title, "uri": f"nnja://docs/{page_id}"})
+    default_loc = LOCATIONS[DEFAULT_LOCATION]
+    if (al := default_loc.get("arraylake")) and al.get("available"):
+        title, md = arraylake_doc.render(al, default_loc["parquet_root"])
+        section, stem = arraylake_doc.PAGE_ID.split("/")
+        (out / "docs" / section).mkdir(parents=True, exist_ok=True)
+        (out / "docs" / section / f"{stem}.md").write_text(md)
+        docs_index.append(
+            {"page": arraylake_doc.PAGE_ID, "title": title, "uri": f"nnja://docs/{arraylake_doc.PAGE_ID}"}
+        )
     _write(out / "docs" / "index.json", docs_index)
 
     catalog_as_of = inv_tables.get("updated_at", "")[:10] or max(catalog_dates, default="")

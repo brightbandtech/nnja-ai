@@ -17,10 +17,43 @@ Design: [NNJA-AI MCP Server — Design](https://claude.ai/artifact/CTtiScWpSZgnu
 | `schema_history(table, column?)` | Content schema epochs and decode decisions |
 | `known_issues(table?, start?, end?)` | Documented caveats |
 | `update_log(since, tables?)` | Appends and fixes after an access date |
-| `plan_read(tables, start, end, columns?, bbox?, platforms?, route?, engine?, output?)` | A Plan plus a PEP 723 script (DuckDB, Polars, PyArrow or pyiceberg) |
+| `plan_read(tables, start, end, columns?, bbox?, platforms?, route?, engine?, output?, catalog?)` | A Plan plus a PEP 723 script (DuckDB, Polars, PyArrow or pyiceberg); `catalog` picks the Iceberg catalog (`static` or `arraylake`) |
 | `review_snippet(code)` | Static lint of read code (never executed) |
 
 There are also resources (`nnja://docs/{section}/{page}`, `nnja://table/{slug}`) and four prompts.
+
+## Arraylake
+
+Every Iceberg table is meant to be served by Arraylake too, Earthmover's Iceberg REST catalog.
+Each table appears as `<namespace>.<data path, lowercased, one nested namespace per path part>`, e.g.
+`nnja-ai-v2.conv.convbufr.adpupa.nc002001`. The server knows this mapping in several places:
+
+- `describe_table` returns `access.arraylake`: the identifier plus ready-to-use PyIceberg, DuckDB and
+  Spark references, and the path the Arraylake web app shows.
+- Name resolution accepts Arraylake identifiers anywhere a table name is taken.
+- `plan_read(..., catalog="arraylake")` writes scripts for PyIceberg, which Earthmover recommends
+  (`arraylake` client, `Client().get_iceberg(org)`), and for DuckDB (`ATTACH ... SUPPORT_NESTED_NAMESPACES true`).
+- `review_snippet` rules NNJA120–124 catch:
+  - a DuckDB attach without `SUPPORT_NESTED_NAMESPACES`;
+  - reads that rely on the catalog's credentials alone;
+  - uppercase identifiers;
+  - `pl.scan_iceberg`;
+  - timestamp literals that DuckDB reads in the local time zone.
+- `nnja://docs/access/arraylake` gives engine setup for PyIceberg, DuckDB, Spark, polars/pandas and others.
+
+The org, namespace, endpoint and credential mode are data, not code. They live in the
+location's `arraylake` block in `bundle.py` (`LOCATIONS`), which is copied into `manifest.json`:
+
+| key | meaning |
+|---|---|
+| `org`, `namespace`, `endpoint` | where the tables live; rename here and rebuild the bundle |
+| `data_credentials` | `own`: Arraylake's handed-out credentials cover only table metadata, so scripts read data files with the caller's Google credentials (today). `vended`: the catalog's credentials cover the data too; scripts drop the extra GCS setup. |
+| `coverage` | `partial`: some tables aren't mirrored yet, and plans warn about it (today). `full`: every catalog table is. |
+| `default_iceberg_catalog` (location) | the catalog `plan_read` uses when none is asked for: `static` today, `arraylake` once coverage is full |
+
+Generated Arraylake scripts need `ARRAYLAKE_TOKEN` (an `ema_…` API token) or an `arraylake auth login`
+session. With `data_credentials: own` they also need Google credentials. If a table isn't mirrored, the
+script stops and says so, and suggests `catalog="static"`.
 
 ## Run it locally
 
@@ -77,7 +110,9 @@ tests/              core and in-process MCP tests over a five-table fixture bund
   `partition_stats` rollup.
 - **The update log is illustrative** until `inventory/updates.json` is published.
 - **The Iceberg route** looks up each table's current metadata file in `iceberg/v2/tables.json` at run
-  time.
+  time (`catalog="static"`), or loads it by name from Arraylake (`catalog="arraylake"`).
+- **Arraylake coverage isn't checked at plan time.** The bundle can't know which tables are mirrored
+  today, so a missing table shows up when the script runs.
 - **`LON` is assumed to be in [-180, 180]** for bounding boxes.
 
 Tests: `uv run pytest`.
