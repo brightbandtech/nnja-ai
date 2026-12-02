@@ -1,0 +1,3 @@
+# Generated catalog bundle (rebuild with `nnja-ai-mcp build-bundle`)
+/bundle/
+.venv/

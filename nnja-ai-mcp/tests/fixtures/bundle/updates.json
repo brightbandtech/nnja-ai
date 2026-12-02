@@ -1,0 +1,1 @@
+{"illustrative":true,"entries":[{"published":"2026-10-23","tables":["*"],"start":"2026-06-02","end":"2026-10-01","kind":"append","summary":"Forward fill to 2026-10-01"},{"published":"2026-10-02","tables":["iasi/mtiasi/NC021241"],"start":"2008-01-01","end":"2026-06-01","kind":"fix","summary":"IASICHN.SCRA dropped; exactly rebuildable from SRAD"}]}
